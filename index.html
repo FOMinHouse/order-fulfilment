@@ -197,8 +197,7 @@ async function loadAll() {
   }
   for (const c of chunks(orderNames, 200)) { const r = await supa.from('ful_orders').select('*').in('order_name', c); if (r.error) throw r.error; ord.push(...r.data); }
   for (const c of chunks(orderNames, 200)) { const r = await supa.from('ful_order_notes').select('*').in('order_name', c).order('created_at'); if (r.error) throw r.error; notes.push(...r.data); }
-  // 20 SKUs x ~38 locations stays under the API's 1000-row response cap (100 SKUs silently truncated, showing 0 stock)
-  for (const c of chunks(skus, 20)) { const r = await supa.from('ful_stock').select('sku,location_name,available,synced_at').in('sku', c).limit(10000); if (r.error) throw r.error; st.push(...r.data); }
+  for (const c of chunks(skus, 100)) { const r = await supa.from('ful_stock').select('sku,location_name,available,synced_at').in('sku', c).limit(10000); if (r.error) throw r.error; st.push(...r.data); }
   S.attempts = att; S.events = ev;
   S.notes = {}; for (const n of notes) (S.notes[n.order_name] ||= []).push(n);
   S.orders = Object.fromEntries(ord.map(o => [o.order_name, o]));
@@ -933,6 +932,7 @@ function renderTabs() {
   // Customer support sees the refund sheet; the tracker, reports, HQ stock adjustments and stores are the admin's only.
   const tabs = [
     ['board', 'Sourcing', openCount],
+    ...(isAdmin() ? [['todo', 'To do', todoCount()]] : []),
     ['lookup', 'Order lookup'],
     ['refunds', 'Refunds', toRefund],
     ...(isAdmin() ? [['tracker', 'Tracker', slaOverdue], ['reports', 'Reports'], ['adjust', 'HQ stock adjustments', adjOpen], ['stores', 'Stores']] : []),
@@ -1120,60 +1120,100 @@ function itemTile(x, items) {
 // "Needs me today": everything waiting on the admin, most urgent first, one row per store (or store + order) with
 // the button that deals with it. Store emails batch like the tile buttons do.
 const TODAY_LATE_REPLY_H = 4, TODAY_LATE_COLLECT_H = 20, TODAY_LATE_RECHECK_H = 4;
+// Row types, in working order: the filter shows one button per type that has rows
+const TODAY_KINDS = [
+  ['store',   'Find stock'],
+  ['recheck', 'Warehouse'],
+  ['chase',   'Chase reply'],
+  ['collect', 'Send collection'],
+  ['aramex',  'Collection check'],
+  ['hold',    'On hold'],
+  ['refund',  'Refunds'],
+];
+const TODAY_KIND_LABEL = Object.fromEntries(TODAY_KINDS);
 function todayRows(items) {
   const rows = [];
   const pairsOf = list => list.map(y => ({ line: y.line, att: y.st.att }));
   const groupBy = (list, key) => list.reduce((m, y) => ((m[key(y)] ||= []).push(y), m), {});
-  const itemsText = list => list.map(y => `${y.line.order_name} · ${y.line.item_name}`).join(' | ');
-  const goTo = cat => () => { S.cat = cat; render(); document.querySelector('.section-head')?.scrollIntoView({ behavior:'smooth' }); };
+  const itemsOf = list => list.map(y => ({ order: y.line.order_name, name: y.line.item_name }));
+  const goTo = cat => () => { S.view = 'board'; S.cat = cat; render(); document.querySelector('.section-head')?.scrollIntoView({ behavior:'smooth' }); };
 
   for (const y of items.filter(y => y.cat === 'need')) {
     const loc = y.st.att?.location_name;
-    rows.push({ rank: 0, title: y.st.key === 'bad' ? `${y.st.att.status === 'noreply' ? 'No reply from' : 'No stock at'} ${short(loc)} – pick another store` : 'Pick a store',
-      meta: itemsText([y]), btn: y.st.key === 'bad' ? ['Ask another store', () => openNextStore(y.line.id, loc, y.st.att.status === 'noreply' ? 'No reply from' : 'No stock at')] : ['Choose store', goTo('need')] });
+    const noReply = y.st.att?.status === 'noreply';
+    rows.push({ rank: 0, kind:'store', store: loc ? short(loc) : '',
+      title: y.st.key === 'bad' ? `${noReply ? 'No reply from' : 'No stock at'} ${short(loc)} – pick another store` : 'Pick a store',
+      items: itemsOf([y]), btn: y.st.key === 'bad' ? ['Ask another store', () => openNextStore(y.line.id, loc, noReply ? 'No reply from' : 'No stock at')] : ['Choose store', goTo('need')] });
   }
   const recheck = items.filter(y => y.cat === 'hq_check' && ageHours(y.line.added_at) >= TODAY_LATE_RECHECK_H);
-  if (recheck.length) rows.push({ rank: 1, title: `Warehouse recheck waiting ${ageText(recheck.map(y => y.line.added_at).sort()[0])}`, meta: itemsText(recheck), btn: ['Open', goTo('hq_check')] });
+  if (recheck.length) rows.push({ rank: 1, kind:'recheck', title:'Warehouse recheck', since: recheck.map(y => y.line.added_at).sort()[0], items: itemsOf(recheck), btn: ['Open', goTo('hq_check')] });
   for (const [loc, list] of Object.entries(groupBy(items.filter(y => y.cat === 'waiting' && ageHours(y.st.att.followup_mail_at || y.st.att.stock_mail_at) >= TODAY_LATE_REPLY_H), y => y.st.att.location_name))) {
-    const since = list.map(y => y.st.att.followup_mail_at || y.st.att.stock_mail_at).sort()[0];
-    rows.push({ rank: 2, title: `${short(loc)} hasn't replied for ${ageText(since)}${list.some(y => y.st.att.followup_mail_at) ? ' (followed up)' : ''}`, meta: itemsText(list),
-      btn: list.some(y => y.st.att.followup_mail_at) ? ['Ask another store', () => moveOnFromStore(list[0].line)] : ['Follow-up email', () => openDraft('followup', loc, pairsOf(list))] });
+    const followed = list.some(y => y.st.att.followup_mail_at);
+    rows.push({ rank: 2, kind:'chase', store: short(loc), title: `${short(loc)} hasn't replied${followed ? ' (followed up)' : ''}`,
+      since: list.map(y => y.st.att.followup_mail_at || y.st.att.stock_mail_at).sort()[0], items: itemsOf(list),
+      btn: followed ? ['Ask another store', () => moveOnFromStore(list[0].line)] : ['Follow-up email', () => openDraft('followup', loc, pairsOf(list))] });
   }
   for (const [loc, list] of Object.entries(groupBy(items.filter(y => y.cat === 'to_check'), y => y.st.att.location_name)))
-    rows.push({ rank: 3, title: `Stock check to send · ${short(loc)}`, meta: itemsText(list), btn: ['Stock check email', () => openDraft('stock', loc, pairsOf(list))] });
+    rows.push({ rank: 3, kind:'store', store: short(loc), title: `Stock check to send · ${short(loc)}`, items: itemsOf(list), btn: ['Stock check email', () => openDraft('stock', loc, pairsOf(list))] });
   for (const [, list] of Object.entries(groupBy(items.filter(y => y.cat === 'to_book'), y => y.st.att.location_name + '|' + y.line.order_name))) {
     const loc = list[0].st.att.location_name;
-    rows.push({ rank: 4, title: `${short(loc)} has it – send the collection email`, meta: itemsText(list), btn: ['Collection email', () => openDraft('collect', loc, pairsOf(list))] });
+    rows.push({ rank: 4, kind:'collect', store: short(loc), title: `${short(loc)} has it – send the collection email`, since: list[0].st.att.replied_at,
+      items: itemsOf(list), btn: ['Collection email', () => openDraft('collect', loc, pairsOf(list))] });
   }
   for (const [, list] of Object.entries(groupBy(items.filter(y => y.cat === 'aramex' && ageHours(y.st.att.collect_followup_at || y.st.att.collect_mail_at) >= TODAY_LATE_COLLECT_H), y => y.st.att.location_name + '|' + y.line.order_name))) {
     const loc = list[0].st.att.location_name;
-    rows.push({ rank: 5, title: `Not confirmed collected from ${short(loc)} for ${ageText(list[0].st.att.collect_followup_at || list[0].st.att.collect_mail_at)}`, meta: itemsText(list),
-      btn: ['Collection follow-up', () => openDraft('collect_followup', loc, pairsOf(list))] });
+    rows.push({ rank: 5, kind:'aramex', store: short(loc), title: `Not confirmed collected · ${short(loc)}`, since: list[0].st.att.collect_followup_at || list[0].st.att.collect_mail_at,
+      items: itemsOf(list), btn: ['Collection follow-up', () => openDraft('collect_followup', loc, pairsOf(list))] });
   }
   const hold = items.filter(y => y.cat === 'hold');
-  if (hold.length) rows.push({ rank: 6, title: `${hold.length} item${hold.length === 1 ? '' : 's'} on hold`, meta: itemsText(hold), btn: ['Open', goTo('hold')] });
+  if (hold.length) rows.push({ rank: 6, kind:'hold', title: `${hold.length} item${hold.length === 1 ? '' : 's'} on hold`, items: itemsOf(hold), btn: ['Open', goTo('hold')] });
   // Items marked for refund but not yet refunded in Shopify (they're off the board, so counted from the lines)
   const toRefund = refundLines().filter(l => !isRefunded(l)).sort((a, b) => String(refundMarkedAt(a)).localeCompare(String(refundMarkedAt(b))));
-  if (toRefund.length) rows.push({ rank: 7,
-    title: `${toRefund.length} item${toRefund.length === 1 ? '' : 's'} to be refunded in Shopify (oldest waiting ${ageText(refundMarkedAt(toRefund[0]))})`,
-    meta: toRefund.map(l => `${l.order_name} · ${l.item_name}`).join(' | '),
+  if (toRefund.length) rows.push({ rank: 7, kind:'refund',
+    title: `${toRefund.length} item${toRefund.length === 1 ? '' : 's'} to refund in Shopify`, since: refundMarkedAt(toRefund[0]), sincePrefix:'oldest ',
+    items: toRefund.map(l => ({ order: l.order_name, name: l.item_name })),
     btn: ['Open refund sheet', () => { S.view = 'refunds'; render(); }] });
   return rows.sort((a, b) => a.rank - b.rank);
 }
 function renderToday(main, items) {
   const rows = todayRows(items);
   const LIMIT = 8;
-  const shown = S.todayAll ? rows : rows.slice(0, LIMIT);
+  const kind = rows.some(r => r.kind === S.todayKind) ? S.todayKind : 'all';
+  const q = String(S.todayQ || '').trim().toLowerCase();
+  const matches = r => !q || [r.title, r.store, ...r.items.map(i => i.order + ' ' + i.name)].join(' ').toLowerCase().includes(q);
+  const filtered = rows.filter(r => (kind === 'all' || r.kind === kind) && matches(r));
+  const shown = S.todayAll ? filtered : filtered.slice(0, LIMIT);
+  const count = k => rows.filter(r => (k === 'all' || r.kind === k) && matches(r)).length;
+
+  const kindBtn = (k, label) => h('button', { 'aria-pressed': String(kind === k), onclick: () => { S.todayKind = k; S.todayAll = false; render(); } },
+    label, h('span', { class:'tdy-n' }, String(count(k))));
+  const search = h('input', { class:'input tdy-search', type:'search', placeholder:'Store, order or item', value: S.todayQ || '', 'aria-label':'Filter Needs me today',
+    oninput: e => { S.todayQ = e.target.value; S.todayFocus = true; render(); } });
+
+  // Age badge: amber while fresh, red once it has waited a day or more
+  const ageBadge = r => r.since ? h('span', { class:'badge ' + (ageHours(r.since) >= 24 ? 'b-bad' : 'b-wait'), title: 'Since ' + when(r.since) }, (r.sincePrefix || '') + ageText(r.since)) : null;
+  const row = r => h('div', { class:'tdy-row' },
+    h('span', { class:'tdy-kind', 'data-kind': r.kind }, TODAY_KIND_LABEL[r.kind]),
+    h('div', { class:'tdy-main' },
+      h('div', { class:'tdy-title' }, r.title),
+      h('div', { class:'tdy-items' }, ...r.items.slice(0, 6).map(i => h('span', { class:'tdy-item', title: i.name }, h('b', null, i.order), ' ', i.name)),
+        r.items.length > 6 ? h('span', { class:'tdy-item more' }, `+${r.items.length - 6} more`) : null)),
+    h('div', { class:'tdy-side' }, ageBadge(r), h('button', { class:'btn primary sm', onclick: r.btn[1] }, r.btn[0])));
+
   main.append(h('section', { class:'tile flags today' },
     h('header', { class:'tile-head' },
       h('div', null, h('div', { class:'tile-title' }, 'Needs me today'),
         h('div', { class:'muted sm' }, rows.length ? 'Everything waiting on you, most urgent first.' : 'Nothing waiting on you right now.')),
       h('span', { class:'badge ' + (rows.length ? 'b-wait' : 'b-sent') }, String(rows.length))),
-    ...shown.map(r => h('div', { class:'flag' },
-      h('div', { class:'flag-main' }, h('div', { class:'item-name' }, r.title), h('div', { class:'meta' }, r.meta)),
-      h('div', { class:'actions' }, h('button', { class:'btn primary sm', onclick: r.btn[1] }, r.btn[0])))),
-    rows.length > LIMIT ? h('button', { class:'btn ghost sm', style:'align-self:flex-start', onclick: () => { S.todayAll = !S.todayAll; render(); } },
-      S.todayAll ? 'Show fewer' : `Show all ${rows.length}`) : null));
+    rows.length ? h('div', { class:'tdy-bar' },
+      h('div', { class:'toggle tdy-kinds', role:'group', 'aria-label':'Show' },
+        kindBtn('all', 'All'), ...TODAY_KINDS.filter(([k]) => rows.some(r => r.kind === k)).map(([k, label]) => kindBtn(k, label))),
+      search) : null,
+    rows.length && !filtered.length ? h('div', { class:'empty' }, 'Nothing matches this filter.') : null,
+    ...shown.map(row),
+    filtered.length > LIMIT ? h('button', { class:'btn ghost sm', style:'align-self:flex-start', onclick: () => { S.todayAll = !S.todayAll; render(); } },
+      S.todayAll ? 'Show fewer' : `Show all ${filtered.length}`) : null));
+  if (S.todayFocus) { S.todayFocus = false; search.focus(); search.setSelectionRange(search.value.length, search.value.length); }
 }
 
 function renderBoard(main) {
@@ -1216,7 +1256,28 @@ function renderBoard(main) {
     ? h('div', { class:'banner', style:'margin-top:-6px' }, `${scanText} It should run every hour – it runs on ${nameOf(ADMIN_EMAIL)}’s computer, so check the PC is on and the Claude app is open.`)
     : h('div', { class:'dim sm', style:'margin-top:-14px' }, `${scanText} Store confirmations update the board automatically, hourly.`));
 
-  if (isAdmin()) renderToday(main, items);
+  // The admin's action lists (Needs me today, Let these stores know, Check these emails) live on the To do tab
+  if (isAdmin()) {
+    const n = todoCount(items);
+    if (n) main.append(h('div', { class:'banner', style:'margin-top:-6px' }, `${n} thing${n === 1 ? '' : 's'} waiting on you. `,
+      h('a', { href:'#', onclick: e => { e.preventDefault(); S.view = 'todo'; render(); } }, 'Open To do')));
+  }
+
+  renderBoardList(main, items, counts);
+}
+
+// Everything on the board shown as category items (one per line that is still in a stage)
+const boardItems = () => S.lines.map(l => { const st = stageOf(l); return { line: l, st, cat: categoryOf(st) }; }).filter(x => x.cat);
+const releaseCount = () => Object.values(pendingReleases()).reduce((n, p) => n + p.length, 0);
+const todoCount = items => todayRows(items || boardItems()).length + releaseCount() + (S.mailFlags || []).length;
+
+// To do tab (admin): what needs Musa today, stores to tell "no longer needed", and emails the scan wasn't sure about
+function renderTodo(main) {
+  const items = boardItems();
+  main.append(h('div', { class:'page-head' },
+    h('div', null, h('div', { class:'page-title' }, 'To do'), h('div', { class:'page-sub' }, 'Everything waiting on you: actions for today, stores to update, and emails to check.')),
+    h('div', { class:'page-actions' }, h('button', { class:'btn', onclick: () => act(async () => {}, 'Refreshed') }, 'Refresh'))));
+  renderToday(main, items);
 
   // Items found at HQ while a store had already been asked: send that store a "no longer needed" email
   const releases = Object.entries(pendingReleases());
@@ -1247,7 +1308,9 @@ function renderBoard(main) {
           isAdmin() && f.action && (f.order_names || []).length ? h('button', { class:'btn primary sm', onclick: () => reviewFlag(f, true) }, 'Apply') : null,
           isAdmin() ? h('button', { class:'btn ghost sm', onclick: () => reviewFlag(f, false) }, 'Dismiss') : null)))));
   }
+}
 
+function renderBoardList(main, items, counts) {
   // Category tiles: one even row; click to show that category below
   main.append(h('div', { class:'cats', role:'tablist', 'aria-label':'Categories' }, ...CATEGORIES.map(c =>
     h('button', { class:'cat' + (counts[c.key] ? '' : ' empty-cat'), role:'tab', 'aria-selected': String(S.cat === c.key), onclick: () => { S.cat = c.key; render(); } },
@@ -2259,6 +2322,7 @@ function render() {
   const hadFocus = document.activeElement?.id === 'q';
   main.textContent = '';
   if (S.view === 'lookup') renderLookup(main);
+  else if (S.view === 'todo' && isAdmin()) renderTodo(main);
   else if (S.view === 'refunds') renderRefunds(main);
   else if (S.view === 'tracker' && isAdmin()) renderTracker(main);
   else if (S.view === 'reports' && isAdmin()) renderReports(main);
