@@ -47,6 +47,8 @@ const isAdmin = () => S.role === 'admin';
 // Customer support can draft store emails and mark them sent (when the admin can't); everything else stays admin-only
 const canEmail = () => isAdmin() || S.role === 'cs';
 const ADMIN_EMAIL = 'musa@freedomofmovement.co.za';
+// The To do tab (Needs me today, store notices, email checks) is the owner's only; other admins don't see it
+const isOwner = () => isAdmin() && String(S.email || '').toLowerCase() === ADMIN_EMAIL;
 const nameOf = email => { const n = String(email || '').split('@')[0]; return n ? n[0].toUpperCase() + n.slice(1) : ''; };
 const signOff = () => isAdmin() ? CONFIG.SIGN_OFF : nameOf(S.email);
 // "by Lariska" next to an email someone else sent
@@ -932,7 +934,7 @@ function renderTabs() {
   // Customer support sees the refund sheet; the tracker, reports, HQ stock adjustments and stores are the admin's only.
   const tabs = [
     ['board', 'Sourcing', openCount],
-    ...(isAdmin() ? [['todo', 'To do', todoCount()]] : []),
+    ...(isOwner() ? [['todo', 'To do', todoCount()]] : []),
     ['lookup', 'Order lookup'],
     ['refunds', 'Refunds', toRefund],
     ...(isAdmin() ? [['tracker', 'Tracker', slaOverdue], ['reports', 'Reports'], ['adjust', 'HQ stock adjustments', adjOpen], ['stores', 'Stores']] : []),
@@ -1257,7 +1259,7 @@ function renderBoard(main) {
     : h('div', { class:'dim sm', style:'margin-top:-14px' }, `${scanText} Store confirmations update the board automatically, hourly.`));
 
   // The admin's action lists (Needs me today, Let these stores know, Check these emails) live on the To do tab
-  if (isAdmin()) {
+  if (isOwner()) {
     const n = todoCount(items);
     if (n) main.append(h('div', { class:'banner', style:'margin-top:-6px' }, `${n} thing${n === 1 ? '' : 's'} waiting on you. `,
       h('a', { href:'#', onclick: e => { e.preventDefault(); S.view = 'todo'; render(); } }, 'Open To do')));
@@ -2322,7 +2324,7 @@ function render() {
   const hadFocus = document.activeElement?.id === 'q';
   main.textContent = '';
   if (S.view === 'lookup') renderLookup(main);
-  else if (S.view === 'todo' && isAdmin()) renderTodo(main);
+  else if (S.view === 'todo' && isOwner()) renderTodo(main);
   else if (S.view === 'refunds') renderRefunds(main);
   else if (S.view === 'tracker' && isAdmin()) renderTracker(main);
   else if (S.view === 'reports' && isAdmin()) renderReports(main);
